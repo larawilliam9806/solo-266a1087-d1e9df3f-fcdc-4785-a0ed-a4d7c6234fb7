@@ -146,22 +146,27 @@ def test_run_with_fault_only_delivered_downloadable(client):
 
 def test_run_rejects_infeasible_limits(client):
     order = ALL_IDS
-    plan_response = plan(client, order).get_json()
+    plan_response = plan(client, order, max_mounts=4).get_json()
     response = client.post(
         "/api/run",
         json={
             "order": order,
             "plan": plan_response["plan"],
             "staging_limit": 262_144,
+            # The limit differs from the confirmed plan (4) and is too small.
             "max_mounts": 1,
         },
     )
     assert response.status_code == 422
+    payload = response.get_json()
+    assert payload["needs_new_plan"] is True
 
 
 def test_run_rejects_bad_fault_file(client):
     order = ["tape-a:atlas/design.md"]
-    plan_response = plan(client, order, staging_limit=10_000).get_json()
+    # The plan must confirm the same limits the run uses, otherwise the
+    # server asks for a fresh plan before it even looks at the fault settings.
+    plan_response = plan(client, order, staging_limit=10_000, max_mounts=2).get_json()
     response = client.post(
         "/api/run",
         json={

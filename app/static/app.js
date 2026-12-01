@@ -10,6 +10,14 @@
     plan: null,
     planKey: null,
     runRecord: null,
+    // Bumped whenever the user changes the selection / order / limits.  A
+    // planning response is only accepted if nothing changed while it was in
+    // flight; anything older is stale and must be thrown away.
+    editSeq: 0,
+    // Identifies the most recent /api/plan request.  Starting a new request or
+    // editing the inputs invalidates responses that are still in flight.
+    requestSeq: 0,
+    pendingPlan: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -19,6 +27,7 @@
   const clearBtn = $("clear-queue");
   const planBtn = $("plan-btn");
   const selectionError = $("selection-error");
+  const planNotice = $("plan-notice");
   const planPanel = $("plan-panel");
   const planSummary = $("plan-summary");
   const planBody = $("plan-body");
@@ -81,7 +90,40 @@
       }
     });
     refreshFaultOptions();
-    invalidatePlan();
+  }
+
+  function resetPlanView() {
+    state.plan = null;
+    state.planKey = null;
+    planPanel.classList.add("hidden");
+    resultPanel.classList.add("hidden");
+    runError.textContent = "";
+  }
+  function setPlanNotice(text) {
+    planNotice.textContent = text || "";
+    planNotice.classList.toggle("hidden", !text);
+  }
+
+  // The user changed the selection, delivery order or a limit.  Anything on
+  // screen — and any planning response still in flight — is now stale.
+  function markInputsChanged(reason) {
+    const hadPending = state.pendingPlan;
+    const hadPlan = state.plan !== null;
+    state.editSeq += 1;
+    state.requestSeq += 1; // invalidate in-flight plan responses
+    state.pendingPlan = false;
+    resetPlanView();
+    planBtn.disabled = false;
+    planBtn.textContent = "生成恢复方案";
+    if (hadPending) {
+      setPlanNotice("输入已变更：等待中的方案已丢弃，请重新生成。");
+    } else if (hadPlan) {
+      setPlanNotice("输入已变更：旧方案已作废，请重新生成后再执行。");
+    } else if (reason === "limits") {
+      setPlanNotice("上限已变更，请重新生成恢复方案。");
+    } else {
+      setPlanNotice("");
+    }
   }
 
   function addFile(id) {
@@ -93,6 +135,7 @@
     selectionError.textContent = "";
     state.queue.push(id);
     renderQueue();
+    markInputsChanged("selection");
   }
 
   queueEl.addEventListener("click", (event) => {
@@ -100,14 +143,20 @@
     if (!btn) return;
     const index = Number(btn.dataset.idx);
     const act = btn.dataset.act;
+    let changed = false;
     if (act === "up" && index > 0) {
       [state.queue[index - 1], state.queue[index]] = [state.queue[index], state.queue[index - 1]];
+      changed = true;
     } else if (act === "down" && index < state.queue.length - 1) {
       [state.queue[index + 1], state.queue[index]] = [state.queue[index], state.queue[index + 1]];
+      changed = true;
     } else if (act === "remove") {
       state.queue.splice(index, 1);
+      changed = true;
     }
+    if (!changed) return;
     renderQueue();
+    markInputsChanged("selection");
   });
 
   document.querySelectorAll(".add-btn").forEach((btn) => {
@@ -115,18 +164,12 @@
   });
 
   clearBtn.addEventListener("click", () => {
+    if (state.queue.length === 0) return;
     state.queue = [];
     selectionError.textContent = "";
     renderQueue();
+    markInputsChanged("selection");
   });
-
-  function invalidatePlan() {
-    state.plan = null;
-    state.planKey = null;
-    planPanel.classList.add("hidden");
-    resultPanel.classList.add("hidden");
-    runError.textContent = "";
-  }
 
   function currentLimits() {
     return {
@@ -135,7 +178,38 @@
     };
   }
 
-  [maxMountsEl, stagingLimitEl].forEach((el) => el.addEventListener("input", invalidatePlan));
+  function limitsKey(limits) {
+    return JSON.stringify({
+      max_mounts: limits.max_mounts,
+      staging_limit: limits.staging_limit,
+    });
+  }
+
+  // Why a response was dropped: "superseded" means a newer planning request
+  // owns the UI now; "edited" means the inputs changed and nothing is
+  // computing any more, so the user needs to be told to regenerate.
+  function droppedPlanKind(requestId, editMark) {
+    if (requestId !== state.requestSeq) return "superseded";
+    if (editMark !== state.editSeq) return "edited";
+    return null;
+  }
+
+  function settlePlanRequest(dropped) {
+    if (dropped === "superseded") {
+      // A newer request is in flight; its own handler restores the button.
+      return;
+    }
+    state.pendingPlan = false;
+    planBtn.disabled = false;
+    planBtn.textContent = "生成恢复方案";
+    if (dropped === "edited") {
+      setPlanNotice("选择、顺序或上限在计算期间发生变更：迟到的方案已丢弃，请重新生成。");
+    }
+  }
+
+  [maxMountsEl, stagingLimitEl].forEach((el) =>
+    el.addEventListener("input", () => markInputsChanged("limits"))
+  );
 
   async function postJSON(url, body) {
     const response = await fetch(url, {
@@ -164,30 +238,51 @@
       selectionError.textContent = "请填写挂载次数上限和暂存字节上限。";
       return;
     }
+    const order = state.queue.slice();
+    const anchorLimits = limitsKey(limits);
+    const requestId = ++state.requestSeq;
+    const editMark = state.editSeq;
+    state.pendingPlan = true;
+    setPlanNotice("");
     planBtn.disabled = true;
     planBtn.textContent = "计算中…";
     try {
       const { ok, data } = await postJSON("/api/plan", {
-        order: state.queue,
+        order,
         max_mounts: limits.max_mounts,
         staging_limit: limits.staging_limit,
       });
+      const dropped = droppedPlanKind(requestId, editMark);
+      if (dropped) {
+        // The late answer is thrown away entirely: never rendered and never
+        // allowed to become the plan that "按方案执行" would mount.
+        settlePlanRequest(dropped);
+        return;
+      }
+      state.pendingPlan = false;
+      planBtn.disabled = false;
+      planBtn.textContent = "生成恢复方案";
       if (!ok) {
         selectionError.textContent = formatApiError(data);
         return;
       }
       state.plan = data;
-      state.planKey = JSON.stringify({ order: state.queue, limits });
+      state.planKey = JSON.stringify({ order, limits: anchorLimits });
       renderPlan(data);
       planPanel.classList.remove("hidden");
       if (data.feasible) {
         planPanel.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     } catch (err) {
-      selectionError.textContent = "请求失败：" + err.message;
-    } finally {
+      const dropped = droppedPlanKind(requestId, editMark);
+      if (dropped) {
+        settlePlanRequest(dropped);
+        return;
+      }
+      state.pendingPlan = false;
       planBtn.disabled = false;
       planBtn.textContent = "生成恢复方案";
+      selectionError.textContent = "请求失败：" + err.message;
     }
   });
 
@@ -328,14 +423,14 @@
 
   runBtn.addEventListener("click", async () => {
     runError.textContent = "";
+    setPlanNotice("");
     if (!state.plan || !state.plan.feasible) {
       runError.textContent = "请先生成可行方案。";
       return;
     }
     const limits = currentLimits();
-    const key = JSON.stringify({ order: state.queue, limits });
-    if (key !== state.planKey) {
-      runError.textContent = "选择或上限已变更，请重新生成方案。";
+    if (JSON.stringify({ order: state.queue, limits: limitsKey(limits) }) !== state.planKey) {
+      runError.textContent = "选择、顺序或上限已变更，请重新生成方案。";
       return;
     }
     if (faultEnabled.checked && !faultFile.value) {
@@ -360,7 +455,7 @@
     runBtn.textContent = "执行中…";
     try {
       const { ok, data } = await postJSON("/api/run", {
-        order: state.queue,
+        order: state.queue.slice(),
         plan: state.plan.plan,
         max_mounts: limits.max_mounts,
         staging_limit: limits.staging_limit,
@@ -370,6 +465,14 @@
       });
       if (!ok) {
         runError.textContent = formatApiError(data);
+        if (data && data.needs_new_plan) {
+          // The server refused because the plan no longer matches the
+          // current selection / limits / tape versions.  Nothing was mounted.
+          state.plan = null;
+          state.planKey = null;
+          planPanel.classList.add("hidden");
+          setPlanNotice("服务端校验未通过，本次未挂载任何卷；请重新生成恢复方案。");
+        }
         return;
       }
       state.runRecord = data;

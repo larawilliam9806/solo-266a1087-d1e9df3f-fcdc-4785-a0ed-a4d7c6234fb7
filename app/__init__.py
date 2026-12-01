@@ -19,6 +19,11 @@ from flask import (
 )
 
 from .catalog import CatalogError, CatalogFile, CatalogStore
+from .confirmation import (
+    ConfirmationError,
+    build_confirmation,
+    validate_confirmed_execution,
+)
 from .executor import ExecutionError, RunRecord, check_download_allowed, execute_plan
 from .solver import PlanError, PlanItem, solve
 
@@ -185,6 +190,19 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
                 f"超过上限 {max_mounts} 次。"
             )
             response["suggestion"] = _suggest_bounds(plan_items)
+        else:
+            # Bind this exact plan to the inputs and tape versions it was
+            # computed for.  /api/run refuses to mount unless it gets it back.
+            try:
+                plan["confirmation"] = build_confirmation(
+                    catalog=catalog,
+                    selected=selected,
+                    plan=plan,
+                    staging_limit=staging_limit,
+                    max_mounts=max_mounts,
+                )
+            except ConfirmationError as exc:
+                return jsonify({"error": str(exc)}), 500
         return jsonify(response)
 
     @app.post("/api/run")
@@ -206,10 +224,14 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
 
         if not isinstance(order, list) or not order:
             return jsonify({"error": "缺少交付顺序。"}), 400
-        if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
-            return jsonify({"error": "缺少恢复计划。"}), 400
         if len(order) > MAX_SELECTION:
             return jsonify({"error": f"一次最多选择 {MAX_SELECTION} 个文件。"}), 400
+        if any(not isinstance(item, str) for item in order):
+            return jsonify({"error": "文件标识格式不正确。"}), 400
+        if len(set(order)) != len(order):
+            return jsonify({"error": "所选文件不能重复。"}), 400
+        if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
+            return jsonify({"error": "缺少恢复计划。"}), 400
 
         selected: list[CatalogFile] = []
         for file_id in order:
@@ -226,7 +248,10 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
         if errors:
             return jsonify({"error": "输入有误。", "field_errors": errors}), 400
 
-        # Re-derive the plan server-side; never trust client-provided steps.
+        # Never trust the client's steps: re-derive the plan server-side and
+        # require the submitted plan to prove it matches this exact selection,
+        # order, limits and the TAR version of every volume it mounts.  A stale
+        # or edited plan is rejected here, before anything is mounted.
         plan_items = [
             PlanItem(
                 index=index,
@@ -245,7 +270,16 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
         except PlanError as exc:
             return jsonify({"error": str(exc)}), 400
         if not result["feasible"]:
-            return jsonify({"error": result["message"], "reason": result["reason"]}), 422
+            return (
+                jsonify(
+                    {
+                        "error": result["message"],
+                        "reason": result["reason"],
+                        "needs_new_plan": True,
+                    }
+                ),
+                422,
+            )
         server_plan = result["plan"]
         if server_plan["mounts"] > max_mounts:
             return (
@@ -256,13 +290,32 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
                             f"{server_plan['mounts']} 次挂载，超过上限 {max_mounts}。"
                         ),
                         "reason": "mount_limit",
+                        "needs_new_plan": True,
                     }
                 ),
                 422,
             )
-        if plan.get("mounts") != server_plan.get("mounts"):
-            # A stale client plan must not change what actually runs.
-            app.logger.info("client plan differs from server plan; using server plan")
+        try:
+            validate_confirmed_execution(
+                catalog=catalog,
+                order=order,
+                plan=plan,
+                staging_limit=staging_limit,
+                max_mounts=max_mounts,
+                confirmation=plan.get("confirmation"),
+            )
+        except ConfirmationError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "reason": "plan_confirmation",
+                        "needs_new_plan": True,
+                        "details": exc.details,
+                    }
+                ),
+                exc.status,
+            )
 
         fault_after_bytes = None
         if fault_enabled:
@@ -296,7 +349,7 @@ def create_app(*, volumes_dir: str | Path | None = None, testing: bool = False) 
         try:
             record = execute_plan(
                 catalog=catalog,
-                plan=server_plan,
+                plan=plan,
                 selected=selected,
                 staging_limit=staging_limit,
                 max_mounts=max_mounts,

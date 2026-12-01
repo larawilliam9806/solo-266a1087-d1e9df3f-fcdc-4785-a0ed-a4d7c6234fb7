@@ -204,6 +204,16 @@ button.ghost { background: transparent; }
 .error { color: var(--bad); font-size: 13px; margin: 10px 0 0; min-height: 1em; }
 .error.large { font-size: 15px; }
 
+.notice {
+  color: var(--warn);
+  border: 1px solid #5a4724;
+  background: #241f14;
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 12.5px;
+  margin: 10px 0 0;
+}
+
 .hidden { display: none !important; }
 
 /* plan */
